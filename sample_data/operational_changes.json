@@ -168,6 +168,17 @@
       }
     ]
   },
+  "reconciliation": {
+    "expected_generation": 1,
+    "effective_at": 1780000600,
+    "records": [
+      {
+        "scope": "*",
+        "catalog_generation": 2,
+        "lexicon_generation": 2
+      }
+    ]
+  },
   "policy": {
     "expected_generation": 1,
     "effective_at": 1780000600,

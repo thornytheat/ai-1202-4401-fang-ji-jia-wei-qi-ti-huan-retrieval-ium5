@@ -126,6 +126,17 @@
       }
     ]
   },
+  "reconciliation": {
+    "expected_generation": 0,
+    "effective_at": 1780000000,
+    "records": [
+      {
+        "scope": "*",
+        "catalog_generation": 1,
+        "lexicon_generation": 1
+      }
+    ]
+  },
   "policy": {
     "expected_generation": 0,
     "effective_at": 1780000000,

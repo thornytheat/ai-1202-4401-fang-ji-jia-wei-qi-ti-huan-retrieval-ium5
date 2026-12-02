@@ -21,12 +21,14 @@ def assemble(service_order, service_order_terms, spare_hits, interchange_review,
             'binding': binding.describe(), 'selection': lookup(picks, service_order, worksheet_payload)}
 
 
-def verified(proposal_result, versions):
+def verified(proposal_result, versions, edition_loader=None, check_editions=True):
     worksheet_form = proposal_result['binding']
-    holder = ReplacementSlipBinding(worksheet_form['query_editions'], worksheet_form['live_editions'], worksheet_form['retrieval_key'])
-    outdated = holder.outdated(versions)
-    if outdated:
-        raise Problem('edition_changed', ', '.join(outdated), 409)
+    holder = ReplacementSlipBinding(worksheet_form['query_editions'], worksheet_form['live_editions'], worksheet_form['retrieval_key'],
+                                    worksheet_form.get('catalog_scope', '*'), worksheet_form.get('lexicon_scope', '*'))
+    if check_editions:
+        outdated = holder.outdated(versions, edition_loader)
+        if outdated:
+            raise Problem('edition_changed', ', '.join(outdated), 409)
     return proposal_result
 
 

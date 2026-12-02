@@ -28,6 +28,7 @@ def stage_initial(desk, maintenance_book_data):
         desk.rewrite.update(maintenance_book_transaction, maintenance_book_data['lexicon'])
         desk.policies.update(maintenance_book_transaction, maintenance_book_data['policy'])
         desk.features.append(maintenance_book_transaction, maintenance_book_data['observations'])
+        desk.reconciliation.update(maintenance_book_transaction, maintenance_book_data['reconciliation'])
         if desk.experiments is not None:
             desk.experiments.update(maintenance_book_transaction, maintenance_book_data['experiment'])
     return True
@@ -36,7 +37,8 @@ def stage_initial(desk, maintenance_book_data):
 def follow_changes(desk, updates):
     staged = desk.manage('stage', updates['catalog'])
     checked = {'feed': staged, 'publication': desk.manage('publish', updates['publication'])}
-    for operation, field in [('lexicon','lexicon'), ('restrictions','policy'), ('observations','observations')]:
+    for operation, field in [('lexicon','lexicon'), ('reconcile','reconciliation'),
+                             ('restrictions','policy'), ('observations','observations')]:
         checked[field] = desk.manage(operation, updates[field])
     if desk.experiments is not None and 'experiment' in updates:
         checked['experiment'] = desk.manage('experiment', updates['experiment'])

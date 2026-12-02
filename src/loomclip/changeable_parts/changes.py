@@ -51,9 +51,10 @@ def restore_heads(prior, latest):
     for spare_reference in sorted(prior.keys() | latest.keys()):
         present = latest.get(spare_reference, {'sequence': 0, 'entry': None})
         historical = prior.get(spare_reference, {'sequence': 0, 'entry': None})
-        # Feed sequence is monotone even when the visible content is restored.
-        restored[spare_reference] = {'sequence': max(present['sequence'], historical['sequence']),
-                                'entry': historical['entry']}
+        # 已撤架（最新快照里 entry 为空）的料号，目录回滚后也不得重新入围；
+        # 来源游标保持单调，旧序号的重发仍会被判为 stale_row_sequence。
+        entry = historical['entry'] if present['entry'] is not None else None
+        restored[spare_reference] = {'sequence': max(present['sequence'], historical['sequence']), 'entry': entry}
     return restored
 
 

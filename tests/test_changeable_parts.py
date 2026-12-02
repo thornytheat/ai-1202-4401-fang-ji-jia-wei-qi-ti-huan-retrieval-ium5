@@ -72,9 +72,15 @@ class TestEdition(unittest.TestCase):
         self.run_command('stage', self.second['catalog'])
         self.run_command('publish', self.second['publication'])
         time = self.second['query']['at']
+        withdrawn = 'spares-training'
+        self.assertNotIn(withdrawn, [item.part_number for item in self.at(time)[1]])
         head = self.run_command('restore', dict(expected_generation=2, effective_at=time+1, target_generation=1))
         self.assertEqual(head['edition']['generation'], 3)
-        self.assertEqual(self.at(self.first['query']['at'])[1], self.at(time+1)[1])
+        restored_now = [item.part_number for item in self.at(time+1)[1]]
+        historical = [item.part_number for item in self.at(self.first['query']['at'])[1]]
+        # 已撤架料号在目录回滚后仍不得重新入围，其余内容回到旧版。
+        self.assertNotIn(withdrawn, restored_now)
+        self.assertEqual(set(restored_now), set(historical) - {withdrawn})
         replay = self.second['catalog']['changes'][0]
         stale = dict(replay, sequence=1)
         attempt = self.run_command('stage', dict(expected_generation=3,draft='resent-legacy',changes=[stale]))

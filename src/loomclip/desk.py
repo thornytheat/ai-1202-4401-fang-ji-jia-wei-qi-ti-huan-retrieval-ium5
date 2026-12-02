@@ -1,4 +1,3 @@
-from dataclasses import replace
 from time import time
 
 from .storage import SparesLedger, Problem, as_object, fingerprint, key, number, whole
@@ -9,7 +8,9 @@ from .loom_compatibility.service import LoomCompatibilityRestrictions
 from .part_recall.service import PartRecallFinder
 from .wear_history.service import WearHistoryObservations, freshness, selection_counts
 from .fit_shortlist.service import FitShortlistDeskDecision
-from .replacement_slip.contracts import ReplacementSlipBinding
+from .edition_reconciliation.service import EditionReconciliation
+from .edition_reconciliation.scoping import query_scope, scoped_live
+from .replacement_slip.contracts import ReplacementSlipAction, ReplacementSlipBinding
 from .replacement_slip.service import ReplacementSlipReceipts
 
 
@@ -25,12 +26,13 @@ class SparesDesk:
         self.finder = PartRecallFinder(settings)
         self.features = WearHistoryObservations(settings)
         self.decider = FitShortlistDeskDecision(settings)
+        self.reconciliation = EditionReconciliation()
         self.receipts = ReplacementSlipReceipts(settings)
         self.experiments = None
         self.commands = {'stage': self.catalog.stage, 'publish': self.catalog.publish, 'restore': self.catalog.restore,
                          'lexicon': self.rewrite.update, 'restrictions': self.policies.update,
-                         'observations': self.features.append}
-        self.streams = ['catalog', 'lexicon', 'restrictions', 'observations']
+                         'observations': self.features.append, 'reconcile': self.reconciliation.update}
+        self.streams = ['catalog', 'lexicon', 'reconciliation', 'restrictions', 'observations']
         if self.experiments is not None:
             self.streams.append('experiments')
             self.commands['experiment'] = self.experiments.update
@@ -48,9 +50,8 @@ class SparesDesk:
             return {spare_name: {'active': maintenance_book_transaction.edition(spare_name, at=now).marker, 'head': maintenance_book_transaction.edition(spare_name).marker}
                     for spare_name in self.streams}
 
-    def _live(self, maintenance_book_transaction, now):
-        live = {spare_name: maintenance_book_transaction.edition(spare_name, at=now).marker for spare_name in self.streams}
-        return live | {'settings': fingerprint(self.settings)}
+    def _live(self, maintenance_book_transaction, now, scope='*'):
+        return scoped_live(maintenance_book_transaction, self.streams, now, scope, fingerprint(self.settings))
 
     def _request(self, worksheet_form, now):
         maintenance_book_data = as_object(worksheet_form, 'query')
@@ -78,14 +79,15 @@ class SparesDesk:
             service_order = self._request(worksheet_form, now)
             digest = self.receipts.request_key(service_order)
             service_order.setdefault('at', now)
-            live = self._live(maintenance_book_transaction, now)
+            scope = query_scope(service_order)
+            live = self._live(maintenance_book_transaction, now, scope)
             existing = self.receipts.cached(maintenance_book_transaction, mechanic, service_order['request_id'], digest, live)
             if existing is not None:
                 return self.receipts.recheck(maintenance_book_transaction, existing, mechanic, now, self.catalog, self.policies)
-            return self.execute(maintenance_book_transaction, mechanic, service_order, now, live, digest)
+            return self.execute(maintenance_book_transaction, mechanic, service_order, now, live, digest, scope)
 
-    def candidates_at(self, maintenance_book_transaction, service_order_demand, as_of, now):
-        maintenance_book_version, spare_entries = self.catalog.at(maintenance_book_transaction, as_of)
+    def candidates_at(self, maintenance_book_transaction, service_order_demand, as_of, now, catalog_edition):
+        spare_entries = self.catalog.snapshots.load(catalog_edition)
         if as_of != now:
             # Grant history is usable only when the principal still has access.
             permitted = self.policies.covers(maintenance_book_transaction, service_order_demand.actor, spare_entries, now)
@@ -93,9 +95,9 @@ class SparesDesk:
             if self.settings['citations']:
                 phase_current = {item.part_number: item for item in self.catalog.at(maintenance_book_transaction, now)[1]}
                 spare_entries = tuple(item for item in spare_entries if phase_current.get(item.part_number) == item)
-        return maintenance_book_version, spare_entries
+        return catalog_edition.marker, spare_entries
 
-    def execute(self, maintenance_book_transaction, mechanic, service_order, now, live, digest):
+    def execute(self, maintenance_book_transaction, mechanic, service_order, now, live, digest, scope):
         at = service_order['at']
         maintenance_book_history = ()
         if 'from_request' in service_order:
@@ -105,10 +107,13 @@ class SparesDesk:
             self.receipts.recheck(maintenance_book_transaction, earlier, mechanic, now, self.catalog, self.policies)
             maintenance_book_history = earlier['context_terms']
         words = self.rewrite.prepare(maintenance_book_transaction, service_order, at, maintenance_book_history)
+        # 对版闸门：只放行该车间叫法表已核对过的名册版，未对版时退回上一对版名册或拒绝签发。
+        catalog_edition, reconciliation_marker, lexicon_marker = self.reconciliation.authorized_catalog(maintenance_book_transaction, scope, at)
         service_order_demand = LoomCompatibilityDemand.read(service_order, mechanic)
-        catalog_version, spare_entries = self.candidates_at(maintenance_book_transaction, service_order_demand, at, now)
+        catalog_version, spare_entries = self.candidates_at(maintenance_book_transaction, service_order_demand, at, now, catalog_edition)
         guarded = self.policies.apply(maintenance_book_transaction, spare_entries, words, service_order_demand, at)
-        ancestry = {'catalog': catalog_version, 'lexicon': words.edition, 'restrictions': guarded.edition}
+        ancestry = {'catalog': catalog_version, 'lexicon': lexicon_marker,
+                    'reconciliation': reconciliation_marker, 'restrictions': guarded.edition}
         spare_hits = self.finder.search(words, guarded.accepted, ancestry)
         names = {spare_candidate.part_number for spare_candidate in spare_hits.matches}
         matched_entries = tuple(spare for spare in guarded.accepted if spare.part_number in names)
@@ -121,17 +126,31 @@ class SparesDesk:
             self.experiments.log_display(maintenance_book_transaction, control, worksheet_selection.details['routing'], now)
         worksheet_selection.details['signal_summary'] = selection_counts(survey_signals)
         worksheet_selection.details['signal_freshness'] = freshness(survey_signals,self.settings['feature_ttl'])
-        binding = ReplacementSlipBinding(ancestry, live, spare_hits.context_key)
+        binding = ReplacementSlipBinding(ancestry, live, spare_hits.context_key, scope, scope)
         return self.receipts.write(maintenance_book_transaction, mechanic, service_order, digest, words, spare_hits, guarded, worksheet_selection, binding)
 
     def receipt(self, mechanic, request_id):
         with self.ledger.transaction() as maintenance_book_transaction:
             now = self.clock()
-            proposal_result = self.receipts.retrieve(maintenance_book_transaction, mechanic, key(request_id, 'request_id'), self._live(maintenance_book_transaction, now))
-            return self.receipts.recheck(maintenance_book_transaction, proposal_result, mechanic, now, self.catalog, self.policies)
+            request_id = key(request_id, 'request_id')
+            stored = self.receipts.stored(maintenance_book_transaction, mechanic, request_id)
+            scope = stored['binding'].get('catalog_scope', '*')
+            live = self._live(maintenance_book_transaction, now, scope)
+            # 先按当前停用令复核资格（业务资格变化优先报 eligibility_changed），再判版次。
+            self.receipts.recheck(maintenance_book_transaction, stored, mechanic, now, self.catalog, self.policies)
+            return self.receipts.retrieve(maintenance_book_transaction, mechanic, request_id, live)
 
     def feedback(self, mechanic, worksheet_form):
         with self.ledger.transaction(writing=True) as maintenance_book_transaction:
             now = self.clock()
-            return self.receipts.feedback(maintenance_book_transaction, mechanic, worksheet_form, now, self._live(maintenance_book_transaction, now),
-                                          lambda proposal_result: self.receipts.recheck(maintenance_book_transaction, proposal_result, mechanic, now, self.catalog, self.policies))
+            action = ReplacementSlipAction.read(worksheet_form)
+            stored = self.receipts.stored(maintenance_book_transaction, mechanic, action.request_id)
+            scope = stored['binding'].get('catalog_scope', '*')
+            live = self._live(maintenance_book_transaction, now, scope)
+
+            def recheck(proposal_result):
+                # 资格（停用令）先于版次判定，保证停用生效后反馈拿到 eligibility_changed。
+                self.receipts.recheck(maintenance_book_transaction, proposal_result, mechanic, now, self.catalog, self.policies)
+                return self.receipts.retrieve(maintenance_book_transaction, mechanic, action.request_id, live)
+
+            return self.receipts.feedback(maintenance_book_transaction, mechanic, worksheet_form, now, live, recheck)

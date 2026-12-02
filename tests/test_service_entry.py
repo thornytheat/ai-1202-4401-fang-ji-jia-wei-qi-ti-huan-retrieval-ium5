@@ -93,6 +93,13 @@ class TestBusinessEntry(unittest.TestCase):
         follow_changes(self.desk, self.modified)
         self.now = self.modified['query']['at'] + 1
         self.desk.manage('restore', {'target_generation':1,'expected_generation':2,'effective_at': self.now})
+        # 回滚产生第 3 代名册；在重新对版之前，对版记录仍只授权到第 2 代，
+        # 且第 2 代里撤架的料号不会因回滚复活。
+        before_reconcile = self.desk.search(self.modified['query'] | {'request_id':'pending-reconcile','at':self.now},'reader')
+        self.assertEqual(before_reconcile['binding']['query_editions']['catalog']['generation'], 2)
+        self.assertNotIn('spares-training', [line['identifier'] for line in before_reconcile['part_numbers']])
+        self.desk.manage('reconcile', {'expected_generation':2,'effective_at':self.now,
+                         'records':[{'scope':'*','catalog_generation':3,'lexicon_generation':2}]})
         suspend = [{'kind':'suspend','selector':'category','subject':item['category'],
                     'opens':self.now,'closes':self.now+100,'reason':'site_suspended'}
                    for item in self.sample['catalog']['changes']]
@@ -101,3 +108,12 @@ class TestBusinessEntry(unittest.TestCase):
         self.assertEqual(result['binding']['query_editions']['catalog']['generation'],3)
         self.assertEqual(result['retrieval']['fallback'],'all_candidates_filtered')
         self.assertEqual(result['part_numbers'],[])
+
+    def test_withdrawn_part_never_returns_after_restore(self):
+        follow_changes(self.desk, self.modified)
+        self.now = self.modified['query']['at'] + 1
+        self.desk.manage('restore', {'target_generation':1,'expected_generation':2,'effective_at': self.now})
+        self.desk.manage('reconcile', {'expected_generation':2,'effective_at':self.now,
+                         'records':[{'scope':'*','catalog_generation':3,'lexicon_generation':2}]})
+        result = self.desk.search(self.modified['query'] | {'request_id':'rollback-check','at':self.now},'reader')
+        self.assertNotIn('spares-training', [line['identifier'] for line in result['part_numbers']])
